@@ -240,6 +240,9 @@ function Ch.ParseNames(text)
         name = string.gsub(name, "%*", "")
         name = string.gsub(name, "|c%x%x%x%x%x%x%x%x", "")
         name = string.gsub(name, "|r", "")
+        -- Rollen-Zeichen vorne: "@" = Moderator, "*" = Besitzer (seit 0.69.1; vorher blieb "@" am Namen haengen und das
+        -- Fluestern an "@Vor Nachname" ergab "Momentan ist kein Spieler mit dem Namen '@...' online")
+        name = string.gsub(name, "^[@%*%+%s]+", "")
         if name ~= "" then out[table.getn(out) + 1] = name end
     end
     return out

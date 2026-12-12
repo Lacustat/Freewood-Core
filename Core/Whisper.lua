@@ -3,6 +3,8 @@
 -- 100 Stueck an einem Stueck ohne Drosselung (an sich selbst). Der Name muss der volle Name sein ("Pinky Freewood").
 -- Ist der Empfaenger offline, steht beim Sender sonst die Systemzeile "Momentan ist kein Spieler mit dem Namen ... online";
 -- sie wird hier ausgeblendet (Filter) und als "offline" gemeldet (Ereignis WHISPER_OFFLINE).
+-- Seit 0.69.1 fuer alle unsichtbaren Fluester-Sendungen der letzten 10 Sekunden (Haken auf SendAddonMessage, auch Codex),
+-- und immer fuer Namen mit "@"/"*" vorne (Rollen-Zeichen aus einer Kanalliste).
 --
 -- Nachrichten: "<Art>|<Text>". Arten: T Test, H Hallo, A Antwort "bereit", K Quittung, S Stopp, P Datenstueck.
 -- Senden der Arten H und P nur bei eingeschalteter Einstellung settings.whisperSend (Standard AN, "Daten an den Entwickler senden").
@@ -22,6 +24,8 @@ W.PREFIX = PREFIX
 W.TARGETS = { "Pinky Freewood", "Dr Freewood" }   -- Empfaenger in dieser Reihenfolge (Net.lua ersetzt sie durch die Admin-Liste)
 W.TEST_TARGET = "Dr Freewood"
 W.last = nil   -- letzte Sendung { name = klein, t = GetTime }
+W.recent = {}  -- seit 0.69.1: alle Empfaenger der letzten Sekunden, klein -> GetTime (auch Sendungen anderer Module, W.NoteSent)
+W.RECENT_KEEP = 10
 
 local function Secret(v)
     return G.issecretvalue and G.issecretvalue(v) or false
@@ -91,6 +95,35 @@ end
 
 local QUIET = { P = true, K = true, L = true, M = true }
 
+-- Empfaenger einer unsichtbaren Fluester-Sendung merken (auch fuer Sendungen anderer Module, z. B. CodexSync), damit die
+-- Systemzeile "kein Spieler mit dem Namen ... online" fuer diesen Namen ausgeblendet wird.
+function W.NoteSent(name)
+    if type(name) ~= "string" or Secret(name) then return end
+    local now = G.GetTime and G.GetTime() or 0
+    W.recent[name:lower()] = now
+    local n = 0
+    for k, t in pairs(W.recent) do
+        if now - t > W.RECENT_KEEP then W.recent[k] = nil else n = n + 1 end
+    end
+end
+
+-- Namen aus "Momentan ist kein Spieler mit dem Namen 'X' online." (ERR_CHAT_PLAYER_NOT_FOUND_S) lesen; nil = andere Meldung
+function W.NotFoundName(msg)
+    if type(msg) ~= "string" or Secret(msg) or msg == "" then return nil end
+    local plain = msg:gsub("\124c%x%x%x%x%x%x%x%x", ""):gsub("\124r", "")
+    local f = G.ERR_CHAT_PLAYER_NOT_FOUND_S
+    if type(f) == "string" and f ~= "" then
+        local i, j = f:find("%%%d*%$?s")
+        if i then
+            local pat = "^" .. f:sub(1, i - 1):gsub("%W", "%%%0") .. "(.+)" .. f:sub(j + 1):gsub("%W", "%%%0") .. "$"
+            local name = plain:match(pat)
+            if name then return name end
+        end
+    end
+    return plain:match("^Momentan ist kein Spieler mit dem Namen '(.+)' online%.?$")
+        or plain:match("^No player named '(.+)' is currently playing%.?$")
+end
+
 -- Einzelne Nachricht senden. Rueckgabe: ok, Ergebnisname. Art T/A/K/S immer erlaubt, H und P nur bei eingeschalteter Einstellung.
 function W.Send(name, text, kind)
     name = CleanName(name)
@@ -101,6 +134,7 @@ function W.Send(name, text, kind)
     local api = G.C_ChatInfo
     if not (api and api.SendAddonMessage) then return false, "keine Schnittstelle" end
     W.last = { name = name:lower(), t = G.GetTime and G.GetTime() or 0 }
+    W.NoteSent(name)
     local ok, res = pcall(api.SendAddonMessage, PREFIX, kind .. "|" .. text, "WHISPER", name)
     local rname = ok and ResultName(res) or "Fehler"
     if not QUIET[kind] then W.Log("out", name, kind .. "|" .. text, rname) end
@@ -254,16 +288,36 @@ local function OnAddon(prefix, text, channel, sender)
 end
 
 -- "Momentan ist kein Spieler mit dem Namen 'X' online." nach einer Sendung an X ausblenden und als offline melden
-local function SystemFilter(_, _, msg, ...)
-    if type(msg) ~= "string" or Secret(msg) or not W.last then return false end
+function W.SystemFilter(_, _, msg, ...)
+    local name = W.NotFoundName(msg)
+    if not name then return false end
+    local key = name:lower()
+    -- "@Name" / "*Name" kann nie ein echter Spieler sein: Rollen-Zeichen aus einer Kanalliste (immer ausblenden)
+    if key:find("^[@%*]") then return true end
     local now = G.GetTime and G.GetTime() or 0
-    if now - W.last.t > 6 then return false end
-    if msg:lower():find(W.last.name, 1, true) then
-        FW:Fire("WHISPER_OFFLINE", W.last.name)
+    local t = W.recent[key]
+    if t and now - t <= W.RECENT_KEEP then
+        FW:Fire("WHISPER_OFFLINE", key)
         return true
     end
     return false
 end
+local SystemFilter = W.SystemFilter
+
+-- Jede WHISPER-Addon-Nachricht (auch aus Codex, Gilde, Brett, Tieren und fremden Addons) meldet ihren Empfaenger an W.NoteSent.
+-- Nachgelagerter Haken (hooksecurefunc): veraendert nichts am Aufruf selbst.
+function W.HookAddonSend()
+    if W.sendHooked or not G.hooksecurefunc then return end
+    local function Note(_, _, dist, target)
+        if dist == "WHISPER" then W.NoteSent(target) end
+    end
+    if G.C_ChatInfo and type(G.C_ChatInfo.SendAddonMessage) == "function" then
+        if pcall(G.hooksecurefunc, G.C_ChatInfo, "SendAddonMessage", Note) then W.sendHooked = true end
+    end
+    if type(G.SendAddonMessage) == "function" then pcall(G.hooksecurefunc, "SendAddonMessage", Note) end
+end
+W.HookAddonSend()
+
 if G.ChatFrame_AddMessageEventFilter then
     pcall(G.ChatFrame_AddMessageEventFilter, "CHAT_MSG_SYSTEM", SystemFilter)
 end
