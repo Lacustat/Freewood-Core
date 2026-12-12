@@ -1,0 +1,5 @@
+package-as: Freewood-Core
+
+ignore:
+  - tests
+  - CHANGELOG.md
